@@ -1,10 +1,11 @@
 const STATIC_CACHE_PREFIX = "tesla-navidrome-static-"
-const STATIC_CACHE_NAME = `${STATIC_CACHE_PREFIX}2026-11-14-2`
+const STATIC_CACHE_NAME = `${STATIC_CACHE_PREFIX}2026-11-28-1`
 const AUDIO_CACHE_NAME = "tesla-navidrome-audio-v1"
 const AUDIO_META_CACHE_NAME = "tesla-navidrome-audio-meta-v1"
 const AUDIO_META_KEY = "/tesla/__offline_audio_metadata__"
 const MAX_AUDIO_CACHE_BYTES = 1_000_000_000
 const APP_SHELL_URL = "/tesla/"
+const audioDownloads = new Map()
 const ICONS = [
   "/tesla/icons/icon-192.png",
   "/tesla/icons/icon-512.png",
@@ -72,7 +73,9 @@ async function enforceAudioCacheLimit(metadata, protectedUrl) {
 }
 
 async function storeAudioResponse(key, response) {
-  if (!response.ok || response.status !== 200) return
+  // Subsonic can return a JSON/XML error with HTTP 200, e.g. for missing files.
+  // Such responses must never poison the offline audio cache.
+  if (!isAudioResponse(response) || response.status !== 200) return
   const audioCache = await caches.open(AUDIO_CACHE_NAME)
   await audioCache.put(key, response.clone())
   const stored = await audioCache.match(key)
@@ -85,6 +88,13 @@ async function storeAudioResponse(key, response) {
 }
 
 async function fetchAndStoreFullAudio(request, key) {
+  if (audioDownloads.has(key.url)) return audioDownloads.get(key.url)
+  const download = downloadFullAudio(request, key).finally(() => audioDownloads.delete(key.url))
+  audioDownloads.set(key.url, download)
+  return download
+}
+
+async function downloadFullAudio(request, key) {
   const headers = new Headers(request.headers)
   headers.delete("range")
   const fullRequest = new Request(request.url, {
@@ -95,6 +105,13 @@ async function fetchAndStoreFullAudio(request, key) {
   })
   const response = await fetch(fullRequest)
   await storeAudioResponse(key, response)
+}
+
+function isAudioResponse(response) {
+  const type = (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase()
+  return response.ok && (type.startsWith("audio/") ||
+    ["application/ogg", "video/ogg", "application/octet-stream"].includes(type)) &&
+    response.headers.get("content-length") !== "0"
 }
 
 async function rangedAudioResponse(response, rangeHeader) {
@@ -139,13 +156,28 @@ async function handleAudioRequest(event) {
   const key = audioCacheKey(url)
   if (!key) return fetch(event.request)
   const audioCache = await caches.open(AUDIO_CACHE_NAME)
-  const cached = await audioCache.match(key)
-  if (cached) {
+  let cached = await audioCache.match(key)
+  if (cached && !isAudioResponse(cached)) {
+    await audioCache.delete(key)
+    cached = null
+  }
+  const recover = url.searchParams.has("_teslaRetry")
+  if (cached && !recover) {
     event.waitUntil(touchAudioEntry(key).catch(() => {}))
     return rangedAudioResponse(cached, event.request.headers.get("range"))
   }
 
-  const response = await fetch(event.request)
+  let response
+  try {
+    response = await fetch(recover ? new Request(event.request, { cache: "no-store" }) : event.request)
+  } catch (error) {
+    // A recovery attempt must still work with valid offline music.
+    if (cached) return rangedAudioResponse(cached, event.request.headers.get("range"))
+    throw error
+  }
+  if (!isAudioResponse(response) && cached) {
+    return rangedAudioResponse(cached, event.request.headers.get("range"))
+  }
   if (response.status === 200) {
     event.waitUntil(storeAudioResponse(key, response.clone()).catch(() => {}))
   } else if (response.status === 206) {

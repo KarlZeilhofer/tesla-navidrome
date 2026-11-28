@@ -31,6 +31,7 @@ import "./styles.css"
 import { controlAuth, createControlConnection, createDeviceIdentity } from "./control.js"
 import { sliderToVolume, volumeToSlider } from "./volume.js"
 import { collectDroppedFiles, isAudioFile, uploadBatches } from "./upload-files.js"
+import { createPlaybackController } from "./playback.js"
 
 const CLIENT = "TeslaNavidrome"
 const API_VERSION = "1.16.1"
@@ -502,12 +503,14 @@ function App() {
   const [remotePlayerOnline, setRemotePlayerOnline] = useState(false)
   const [remotePlaybackState, setRemotePlaybackState] = useState(null)
   const audioRef = useRef(null)
+  const playbackRef = useRef(null)
+  const playbackFailureRef = useRef(() => {})
+  const playbackFailureCountRef = useRef(0)
   const searchInputRef = useRef(null)
   const currentRowRef = useRef(null)
   const contentRef = useRef(null)
   const resultsPaneRef = useRef(null)
   const queuePaneRef = useRef(null)
-  const pendingSeekRef = useRef(savedState?.position || 0)
   const didRestorePositionRef = useRef(false)
   const didLoadInitialResultsRef = useRef(false)
   const randomRefillRunning = useRef(false)
@@ -823,7 +826,7 @@ function App() {
     if (!audio) return
     audio.currentTime = 0
     setTime((value) => ({ ...value, current: 0 }))
-    audio.play().catch((err) => setStatus(err.message))
+    playbackRef.current?.play()
   }, [])
 
   const next = useCallback(async () => {
@@ -833,6 +836,7 @@ function App() {
 
     const futureCountBeforeSkip = verlauf.length - currentIndex - 1
     if (futureCountBeforeSkip > 0) {
+      if (verlauf[currentIndex + 1]?.id === currentSong?.id) restartCurrentSong()
       setCurrentIndex((idx) => idx + 1)
       if (RADIO_MODES.has(repeatMode) && futureCountBeforeSkip <= RADIO_LOOKAHEAD) {
         addRadioFuture(repeatMode, RADIO_LOOKAHEAD - futureCountBeforeSkip + 1)
@@ -845,15 +849,15 @@ function App() {
       return
     }
     if (repeatMode === "playlist") {
-      if (verlauf.length === 1) restartCurrentSong()
-      else setCurrentIndex(0)
+      if (verlauf.length === 1 || verlauf[0]?.id === currentSong?.id) restartCurrentSong()
+      if (verlauf.length > 1) setCurrentIndex(0)
       return
     }
     if (RADIO_MODES.has(repeatMode)) {
       const added = await addRadioFuture(repeatMode, MIN_FUTURE)
       if (added.length) setCurrentIndex((idx) => idx + 1)
     }
-  }, [addRadioFuture, currentIndex, currentSong, repeatMode, restartCurrentSong, verlauf.length, remotePairing])
+  }, [addRadioFuture, currentIndex, currentSong, repeatMode, restartCurrentSong, verlauf, remotePairing])
 
   const continueAfterSongEnd = useCallback(async () => {
     if (currentIndex < 0 || !verlauf.length) return
@@ -863,12 +867,13 @@ function App() {
       return
     }
     if (currentIndex < verlauf.length - 1) {
+      if (verlauf[currentIndex + 1]?.id === currentSong?.id) restartCurrentSong()
       setCurrentIndex((idx) => idx + 1)
       return
     }
     if (repeatMode === "playlist") {
-      if (verlauf.length === 1) restartCurrentSong()
-      else setCurrentIndex(0)
+      if (verlauf.length === 1 || verlauf[0]?.id === currentSong?.id) restartCurrentSong()
+      if (verlauf.length > 1) setCurrentIndex(0)
       return
     }
     if (RADIO_MODES.has(repeatMode)) {
@@ -879,7 +884,7 @@ function App() {
       }
     }
     setIsPlaying(false)
-  }, [addRadioFuture, currentIndex, repeatMode, restartCurrentSong, verlauf.length])
+  }, [addRadioFuture, currentIndex, currentSong?.id, repeatMode, restartCurrentSong, verlauf])
 
   const previous = useCallback(() => {
     if (remotePairing) return sendRemoteCommand("previous")
@@ -890,8 +895,9 @@ function App() {
       return
     }
     markCurrentSongSkip()
+    if (currentIndex > 0 && verlauf[currentIndex - 1]?.id === currentSong?.id) restartCurrentSong()
     setCurrentIndex((idx) => Math.max(0, idx - 1))
-  }, [currentSong, remotePairing])
+  }, [currentIndex, currentSong, remotePairing, restartCurrentSong, verlauf])
 
   const togglePlayback = useCallback(async () => {
     if (remotePairing) return sendRemoteCommand("toggle")
@@ -901,10 +907,10 @@ function App() {
       insertAndPlay(visibleSongs[0])
       return
     }
-    if (audio.paused) {
-      await audio.play()
+    if (!playbackRef.current?.wantsPlayback) {
+      playbackRef.current?.play()
     } else {
-      audio.pause()
+      playbackRef.current?.pause()
     }
   }, [currentSong, visibleSongs, remotePairing])
 
@@ -926,7 +932,7 @@ function App() {
     setVerlauf(nextSavedState?.verlauf || [])
     setCurrentIndex(nextSavedState?.currentIndex ?? -1)
     setTime({ current: nextSavedState?.position || 0, duration: 0 })
-    pendingSeekRef.current = nextSavedState?.position || 0
+    playbackFailureCountRef.current = 0
     didRestorePositionRef.current = false
     didLoadInitialResultsRef.current = false
     setSongs([])
@@ -1028,17 +1034,34 @@ function App() {
     window.setTimeout(() => searchInputRef.current?.focus(), 0)
   }, [searchMode])
 
+  playbackFailureRef.current = () => {
+    playbackFailureCountRef.current += 1
+    const canAdvance = playbackFailureCountRef.current < 3 &&
+      (currentIndex < verlauf.length - 1 || RADIO_MODES.has(repeatMode))
+    setStatus(canAdvance
+      ? `„${currentSong?.title || "Titel"}“ ist nicht abspielbar und wird übersprungen.`
+      : `Wiedergabe fehlgeschlagen. Bitte Verbindung prüfen oder einen anderen Titel wählen.`)
+    if (canAdvance) next()
+    else setIsPlaying(false)
+  }
+
+  useEffect(() => {
+    const audio = audioRef.current
+    if (!audio) return
+    const playback = createPlaybackController(audio, {
+      onBlocked: () => setStatus("Zum Starten der Wiedergabe bitte Play tippen."),
+      onFailure: () => playbackFailureRef.current(),
+    })
+    playbackRef.current = playback
+    return () => { playback.destroy(); playbackRef.current = null }
+  }, [auth.isAuthenticated, canUseApi])
+
   useEffect(() => {
     const audio = audioRef.current
     if (!audio) return
     const onTime = () => {
+      if (audio.currentTime > 1 && !audio.paused) playbackFailureCountRef.current = 0
       setTime({ current: audio.currentTime || 0, duration: audio.duration || currentSong?.duration || 0 })
-    }
-    const onLoaded = () => {
-      if (pendingSeekRef.current > 0 && Number.isFinite(audio.duration)) {
-        audio.currentTime = Math.min(pendingSeekRef.current, Math.max(0, audio.duration - 1))
-        pendingSeekRef.current = 0
-      }
     }
     const onEnded = () => { if (currentSong?.id) radioSkippedRef.current.delete(currentSong.id); continueAfterSongEnd() }
     const onPlay = () => {
@@ -1052,14 +1075,12 @@ function App() {
     const onPause = () => setIsPlaying(false)
     audio.addEventListener("timeupdate", onTime)
     audio.addEventListener("durationchange", onTime)
-    audio.addEventListener("loadedmetadata", onLoaded)
     audio.addEventListener("ended", onEnded)
     audio.addEventListener("play", onPlay)
     audio.addEventListener("pause", onPause)
     return () => {
       audio.removeEventListener("timeupdate", onTime)
       audio.removeEventListener("durationchange", onTime)
-      audio.removeEventListener("loadedmetadata", onLoaded)
       audio.removeEventListener("ended", onEnded)
       audio.removeEventListener("play", onPlay)
       audio.removeEventListener("pause", onPause)
@@ -1078,31 +1099,23 @@ function App() {
     if (remotePairing) {
       if (!wasRemoteRef.current) localPositionRef.current = audioRef.current?.currentTime || 0
       wasRemoteRef.current = true
-      audioRef.current?.pause()
+      playbackRef.current?.pause()
       playStartRef.current = { songId: "", startedAt: 0, duration: 0 }
       return
     }
     if (!audioRef.current) return
-    if (!streamUrl) { audioRef.current.pause(); audioRef.current.removeAttribute("src"); return }
+    if (!streamUrl) { playbackRef.current?.pause(); audioRef.current.removeAttribute("src"); return }
     if (wasRemoteRef.current) {
       wasRemoteRef.current = false
-      pendingSeekRef.current = localPositionRef.current
-      audioRef.current.src = streamUrl
+      playbackRef.current?.load(streamUrl, { autoplay: false, startAt: localPositionRef.current })
       return
     }
     const shouldRestore =
       !didRestorePositionRef.current &&
       currentSong?.id === savedState?.verlauf?.[savedState.currentIndex]?.id &&
       savedState.position > 0
-    pendingSeekRef.current = shouldRestore ? savedState.position : 0
     didRestorePositionRef.current = true
-    audioRef.current.removeAttribute("poster")
-    audioRef.current.src = streamUrl
-    audioRef.current.play().catch((err) => {
-      if (savedState?.wasPlaying) {
-        setStatus(`Zum Fortsetzen bitte Play tippen: ${err.message}`)
-      }
-    })
+    playbackRef.current?.load(streamUrl, { startAt: shouldRestore ? savedState.position : 0 })
   }, [currentSong?.id, savedState, streamUrl, remotePairing])
 
   useEffect(() => {
@@ -1121,8 +1134,8 @@ function App() {
         // Some Chromium builds expose Media Session but not every action.
       }
     }
-    setHandler("play", togglePlayback)
-    setHandler("pause", togglePlayback)
+    setHandler("play", () => remotePairing ? sendRemoteCommand("play") : playbackRef.current?.play())
+    setHandler("pause", () => remotePairing ? sendRemoteCommand("pause") : playbackRef.current?.pause())
     setHandler("previoustrack", previous)
     setHandler("nexttrack", next)
   }, [currentSong, next, previous, togglePlayback])
@@ -1168,6 +1181,7 @@ function App() {
   function insertAndPlay(song) {
     if (remotePairing) return sendRemoteCommand("queue_song", { song, mode: "play" })
     markCurrentSongSkip()
+    if (song.id === currentSong?.id) restartCurrentSong()
     setVerlauf((items) => {
       const index = currentIndex >= 0 ? currentIndex : -1
       return [...items.slice(0, index + 1), { ...song, radioGenerated: false }, ...items.slice(index + 1)]
@@ -1977,7 +1991,7 @@ function App() {
 
   function logout() {
     const nextProfiles = removeUserProfile(auth.username)
-    audioRef.current?.pause()
+    playbackRef.current?.pause()
     clearAuth()
     setUserProfiles(nextProfiles)
     if (nextProfiles.length) {
@@ -1998,14 +2012,14 @@ function App() {
 
   function switchUser(profile) {
     if (!profile?.username) return
-    audioRef.current?.pause()
+    playbackRef.current?.pause()
     activateUserProfile(profile)
     setAuth(authState())
     setMenu(null)
   }
 
   function loginAnotherUser() {
-    audioRef.current?.pause()
+    playbackRef.current?.pause()
     clearAuth()
     setAuth(emptyAuthState())
     setMenu(null)
@@ -2014,8 +2028,8 @@ function App() {
   remoteCommandHandlerRef.current = (command, payload) => {
     if (remotePairing) return
     const audio = audioRef.current
-    if (command === "play") audio?.play().catch((err) => setStatus(`Fernsteuerung: ${err.message}`))
-    if (command === "pause") audio?.pause()
+    if (command === "play") playbackRef.current?.play()
+    if (command === "pause") playbackRef.current?.pause()
     if (command === "toggle") togglePlayback()
     if (command === "next") next()
     if (command === "previous") previous()
@@ -2037,6 +2051,7 @@ function App() {
       if (Number.isInteger(index) && index >= 0 && index < verlauf.length) {
         setVerlauf((items) => items.map((song, itemIndex) => itemIndex === index ? { ...song, radioGenerated: false } : song))
         if (index !== currentIndex) markCurrentSongSkip()
+        if (verlauf[index]?.id === currentSong?.id) restartCurrentSong()
         setCurrentIndex(index)
       }
     }
@@ -2346,6 +2361,7 @@ function App() {
                   if (remotePairing) return sendRemoteCommand("play_index", { index })
                   setVerlauf((items) => items.map((song, itemIndex) => itemIndex === index ? { ...song, radioGenerated: false } : song))
                   if (index !== currentIndex) markCurrentSongSkip()
+                  if (song.id === currentSong?.id) restartCurrentSong()
                   setCurrentIndex(index)
                 }}
                 onMove={moveVerlaufItem}
